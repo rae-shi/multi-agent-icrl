@@ -92,6 +92,8 @@ class PPOLagrangian(OnPolicyWithCostAlgorithm):
         penalty_min_value: Optional[float] = None,
         update_penalty_after: int = 1,
         budget: float = 0.,
+        per_agent: bool = False,
+        agent_budgets: Optional[list] = None,
         tensorboard_log: Optional[str] = None,
         create_eval_env: bool = False,
         pid_kwargs: Optional[Dict[str, Any]] = None,
@@ -139,6 +141,9 @@ class PPOLagrangian(OnPolicyWithCostAlgorithm):
         self.penalty_min_value = penalty_min_value
         self.update_penalty_after = update_penalty_after
         self.budget = budget
+        # per_agent=True: fully decentralized training (variant D); needs PerAgentTwoCriticsMlpPolicy
+        self.per_agent = per_agent
+        self.agent_budgets = agent_budgets
         self.pid_kwargs = pid_kwargs
 
         if _init_setup_model:
@@ -160,6 +165,16 @@ class PPOLagrangian(OnPolicyWithCostAlgorithm):
                                       delta_d_ema_alpha=self.pid_kwargs['delta_d_ema_alpha'])
         else:
             raise ValueError("Unrecognized value for argument 'algo_type' in PPOLagrangian")
+        if self.per_agent:
+            if not hasattr(self.policy, "agent_policies"):
+                raise ValueError("per_agent needs a policy with one network per agent (PerAgentTwoCriticsMlpPolicy)")
+            if self.algo_type != 'lagrangian':
+                raise ValueError("per_agent is implemented for algo_type 'lagrangian' only")
+            budgets = self.agent_budgets if self.agent_budgets is not None else [self.budget, self.budget]
+            if len(budgets) != 2:
+                raise ValueError("agent_budgets must have one value per agent (2)")
+            self.agent_duals = [DualVariable(b, self.penalty_learning_rate, self.penalty_initial_value,
+                                             self.penalty_min_value) for b in budgets]
         # Initialize schedules for policy/value clipping
         self.clip_range = get_schedule_fn(self.clip_range)
         if self.clip_range_reward_vf is not None:
@@ -179,6 +194,8 @@ class PPOLagrangian(OnPolicyWithCostAlgorithm):
         Update policy using the currently gathered
         rollout buffer.
         """
+        if self.per_agent:
+            return self._train_per_agent()
         # Update optimizer learning rate
         self._update_learning_rate(self.policy.optimizer)
         # Compute current clip range
@@ -335,6 +352,161 @@ class PPOLagrangian(OnPolicyWithCostAlgorithm):
             logger.record("train/clip_range_reward_vf", clip_range_reward_vf)
         if self.clip_range_cost_vf is not None:
             logger.record("train/clip_range_cost_vf", clip_range_cost_vf)
+
+    def _train_per_agent(self) -> None:
+        """Fully decentralized update (separate networks per agent, from PerAgentTwoCriticsPolicy).
+
+        Two independent PPO-Lagrangian learners on one two-row buffer. Each agent has its own loss
+        (a mean over its own rows only), its own optimizer, its own gradient clipping, its own KL early
+        stopping, and its own multiplier and budget. Rows are assigned by the one-hot agent id
+        (row 2s = agent 0, row 2s+1 = agent 1).
+        """
+        n_agents = 2
+        policies = self.policy.agent_policies
+        for p in policies:
+            self._update_learning_rate(p.optimizer)
+        clip_range = self.clip_range(self._current_progress_remaining)
+        clip_range_reward_vf = None if self.clip_range_reward_vf is None else \
+            self.clip_range_reward_vf(self._current_progress_remaining)
+        clip_range_cost_vf = None if self.clip_range_cost_vf is None else \
+            self.clip_range_cost_vf(self._current_progress_remaining)
+
+        nus = [d.nu().item() for d in self.agent_duals]        # fixed during this update
+        active = [True] * n_agents
+        early_stop_epoch = [self.n_epochs] * n_agents
+        last_kl = [0.0] * n_agents
+        logs = {k: [[] for _ in range(n_agents)] for k in ("entropy", "pg", "rv", "cv", "clip")}
+
+        for epoch in range(self.n_epochs):
+            kl_batches = [[] for _ in range(n_agents)]
+            for rollout_data in self.rollout_buffer.get(self.batch_size):
+                actions = rollout_data.actions
+                if isinstance(self.action_space, spaces.Discrete):
+                    actions = rollout_data.actions.long().flatten()
+                if self.use_sde:
+                    for p in policies:
+                        p.reset_noise(self.batch_size)
+
+                obs = rollout_data.observations
+                is_a1 = self.policy.agent1_mask(obs)
+                masks = (~is_a1, is_a1)
+                reward_values, cost_values, log_prob, entropy = self.policy.evaluate_actions(obs, actions)
+                reward_values = reward_values.flatten()
+                cost_values = cost_values.flatten()
+                ratio = th.exp(log_prob - rollout_data.old_log_prob)
+
+                total_loss = None
+                stepping = [False] * n_agents
+                for i, m in enumerate(masks):
+                    n_rows = int(m.sum())
+                    if n_rows == 0:
+                        continue
+                    with th.no_grad():
+                        kl_batches[i].append(th.mean(rollout_data.old_log_prob[m] - log_prob[m]).item())
+                    if not active[i] or n_rows < 2:
+                        continue
+
+                    ra = rollout_data.reward_advantages[m]
+                    ra = (ra - ra.mean()) / (ra.std() + 1e-8)          # normalized within this agent
+                    ca = rollout_data.cost_advantages[m]
+                    ca = ca - ca.mean()                                  # centered, not rescaled
+                    r = ratio[m]
+                    surrogate = th.min(ra * r, ra * th.clamp(r, 1 - clip_range, 1 + clip_range))
+                    pg_loss = ((-surrogate + nus[i] * ca * r) / (1 + nus[i])).mean()
+
+                    rv = reward_values[m]
+                    if clip_range_reward_vf is not None:
+                        old = rollout_data.old_reward_values[m]
+                        rv = old + th.clamp(rv - old, -clip_range_reward_vf, clip_range_reward_vf)
+                    cv = cost_values[m]
+                    if clip_range_cost_vf is not None:
+                        old = rollout_data.old_cost_values[m]
+                        cv = old + th.clamp(cv - old, -clip_range_cost_vf, clip_range_cost_vf)
+                    rv_loss = F.mse_loss(rollout_data.reward_returns[m], rv)
+                    cv_loss = F.mse_loss(rollout_data.cost_returns[m], cv)
+                    ent_loss = -th.mean(-log_prob[m]) if entropy is None else -th.mean(entropy[m])
+
+                    agent_loss = (pg_loss + self.ent_coef * ent_loss
+                                  + self.reward_vf_coef * rv_loss + self.cost_vf_coef * cv_loss)
+                    # the agents' parameters are disjoint, so the sum gives each agent its own gradient
+                    total_loss = agent_loss if total_loss is None else total_loss + agent_loss
+                    stepping[i] = True
+
+                    logs["pg"][i].append(pg_loss.item())
+                    logs["rv"][i].append(rv_loss.item())
+                    logs["cv"][i].append(cv_loss.item())
+                    logs["entropy"][i].append(ent_loss.item())
+                    logs["clip"][i].append(th.mean((th.abs(r - 1) > clip_range).float()).item())
+
+                if total_loss is None:
+                    continue
+                for p in policies:
+                    p.optimizer.zero_grad()
+                total_loss.backward()
+                for i, p in enumerate(policies):
+                    if stepping[i]:                                     # stopped agents are not stepped at all
+                        th.nn.utils.clip_grad_norm_(p.parameters(), self.max_grad_norm)
+                        p.optimizer.step()
+
+            for i in range(n_agents):
+                if kl_batches[i]:
+                    last_kl[i] = float(np.mean(kl_batches[i]))
+                if active[i] and self.target_kl is not None and last_kl[i] > 1.5 * self.target_kl:
+                    active[i] = False
+                    early_stop_epoch[i] = epoch
+                    if self.verbose > 0:
+                        print(f"Agent {i}: early stopping at step {epoch} due to reaching max kl: {last_kl[i]:.2f}")
+            if not any(active):
+                break
+
+        self._n_updates += self.n_epochs
+
+        # Update each agent's dual variable from its own rows' original (unnormalized) cost
+        costs = np.asarray(self.rollout_buffer.orig_costs)          # (n_steps, n_rows), not flattened by get()
+        if costs.ndim != 2:
+            raise RuntimeError("expected orig_costs of shape (n_steps, n_rows), got {0}".format(costs.shape))
+        agent_costs = [float(np.mean(costs[:, i::2])) for i in range(n_agents)]
+        average_cost = float(np.mean(costs))
+        total_cost = float(np.sum(costs))
+        if self.update_penalty_after is None or ((self._n_updates/self.n_epochs) % self.update_penalty_after == 0):
+            for dual, c in zip(self.agent_duals, agent_costs):
+                dual.update_parameter(c)
+
+        explained_reward_var = explained_variance(self.rollout_buffer.reward_returns.flatten(), self.rollout_buffer.reward_values.flatten())
+        explained_cost_var = explained_variance(self.rollout_buffer.cost_returns.flatten(), self.rollout_buffer.cost_values.flatten())
+
+        def avg(key):
+            vals = [v for i in range(n_agents) for v in logs[key][i]]
+            return float(np.mean(vals)) if vals else float("nan")
+
+        logger.record("train/entropy_loss", avg("entropy"))
+        logger.record("train/policy_gradient_loss", avg("pg"))
+        logger.record("train/reward_value_loss", avg("rv"))
+        logger.record("train/cost_value_loss", avg("cv"))
+        logger.record("train/approx_kl", float(np.mean(last_kl)))
+        logger.record("train/clip_fraction", avg("clip"))
+        logger.record("train/mean_reward_advantages", np.mean(self.rollout_buffer.reward_advantages.flatten()))
+        logger.record("train/mean_cost_advantages", np.mean(self.rollout_buffer.cost_advantages.flatten()))
+        logger.record("train/reward_explained_variance", explained_reward_var)
+        logger.record("train/cost_explained_variance", explained_cost_var)
+        nus_after = [d.nu().item() for d in self.agent_duals]
+        logger.record("train/nu", float(np.mean(nus_after)))
+        logger.record("train/nu_loss", float(np.mean([d.loss.item() for d in self.agent_duals])))
+        logger.record("train/average_cost", average_cost)
+        logger.record("train/total_cost", total_cost)
+        logger.record("train/early_stop_epoch", float(np.mean(early_stop_epoch)))
+        stds = [th.exp(p.log_std).mean().item() for p in policies]
+        logger.record("train/std", float(np.mean(stds)))
+        for i in range(n_agents):
+            logger.record("train/nu_agent{0}".format(i), nus_after[i])
+            logger.record("train/average_cost_agent{0}".format(i), agent_costs[i])
+            logger.record("train/std_agent{0}".format(i), stds[i])
+            logger.record("train/approx_kl_agent{0}".format(i), last_kl[i])
+            logger.record("train/early_stop_epoch_agent{0}".format(i), early_stop_epoch[i])
+            logger.record("train/policy_gradient_loss_agent{0}".format(i),
+                          float(np.mean(logs["pg"][i])) if logs["pg"][i] else float("nan"))
+        logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
+        logger.record("train/clip_range", clip_range)
 
     def learn(
         self,

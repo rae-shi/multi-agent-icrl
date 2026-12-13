@@ -436,9 +436,10 @@ register(
 # PYTHONPATH so that the subprocesses created by SubprocVecEnv can import it.
 
 for _level in (1, 2):
-    register(
-        id="SafetyAntMultiGoal{0}Joint-v0".format(_level),
-        entry_point="envs.wrappers.safety_multigoal_joint:SafetyMultiGoalJoint",
-        kwargs={"level": _level},
+    for _robot in ("Ant", "Point"):
+        register(
+            id="Safety{0}MultiGoal{1}Joint-v0".format(_robot, _level),
+            entry_point="envs.wrappers.safety_multigoal_joint:SafetyMultiGoalJoint",
+            kwargs={"level": _level, "agent": _robot},
         nondeterministic=False,
     )

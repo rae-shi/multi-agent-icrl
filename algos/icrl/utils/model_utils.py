@@ -229,6 +229,8 @@ def load_ppo_config(config, train_env, seed, log_file):
             "penalty_initial_value": config['PPO']['penalty_initial_value'],
             "penalty_learning_rate": config['PPO']['penalty_learning_rate'],
             "budget": config['PPO']['budget'],
+            'per_agent':config['PPO'].get('per_agent', False),
+            'agent_budgets':config['PPO'].get('agent_budgets', None),
             "pid_kwargs": dict(alpha=config['PPO']['budget'],
                                penalty_init=config['PPO']['penalty_initial_value'],
                                Kp=config['PPO']['proportional_control_coeff'],
